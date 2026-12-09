@@ -11,6 +11,7 @@ NEXUS · 服务集成操控台
 
 import sys
 import os
+import json
 import time
 import math
 import queue
@@ -603,6 +604,48 @@ def clear_system_proxy_registry() -> Optional[str]:
         return str(exc)
 
 
+def apply_system_proxy_registry(proxy: str) -> tuple[Optional[str], dict]:
+    """直接设置当前用户的系统代理与 Windows 合规例外列表（守候未运行时使用）。
+
+    返回 (error, info)。error 为 None 表示成功；不会启动守候进程。
+    """
+    norm = proxy_config.normalize_proxy(proxy)
+    if not norm:
+        return f"无效代理地址：{proxy}", {}
+
+    bypass_str = proxy_config.load_bypass_list()
+    bypass_items = [item for item in bypass_str.split(";") if item]
+    old_bypass = ""
+    try:
+        import winreg
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER, REG_INTERNET, 0, winreg.KEY_READ
+            ) as rkey:
+                old_bypass = winreg.QueryValueEx(rkey, "ProxyOverride")[0] or ""
+        except OSError:
+            old_bypass = ""
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, REG_INTERNET, 0, winreg.KEY_SET_VALUE
+        ) as key:
+            winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 1)
+            winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, norm)
+            winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ, bypass_str)
+        ctypes.windll.wininet.InternetSetOptionW(0, 39, 0, 0)
+        ctypes.windll.wininet.InternetSetOptionW(0, 37, 0, 0)
+    except OSError as exc:
+        return str(exc), {}
+
+    old_info = proxy_config.sanitize_bypass_list_detailed(old_bypass) if old_bypass else {}
+    return None, {
+        "proxy": norm,
+        "bypass_count": len(bypass_items),
+        "had_cidr": bool(old_info.get("cidr_fixed")),
+        "had_comma": bool(old_info.get("comma_fixed")),
+    }
+
+
 class ServicePanel(tk.Frame):
     """服务操控面板（丝印编号 + 模块标签 + 启停键组 + 指令芯片 + 终端缓冲区）"""
     def __init__(
@@ -618,6 +661,7 @@ class ServicePanel(tk.Frame):
         allow_input: bool = False,
         quick_actions: Optional[list[tuple[str, str | Callable[[], None]]]] = None,
         fixed_actions: Optional[list[tuple[str, str | Callable[[], None]]]] = None,
+        quick_tooltip: str = "点击下发指令到服务终端",
         config_command: Optional[Callable[[], None]] = None,
         max_buffer_rows: int = 35,
         watchdog_seconds: int = 0,
@@ -641,6 +685,7 @@ class ServicePanel(tk.Frame):
         self.allow_input = allow_input
         self.quick_actions = quick_actions or []
         self.fixed_actions = fixed_actions or []
+        self.quick_tooltip = quick_tooltip
         self.config_command = config_command
         self.on_status_change = on_status_change
 
@@ -883,7 +928,7 @@ class ServicePanel(tk.Frame):
             )
             b.gap_left = 0
             b.is_fixed = False
-            ToolTip(b, "点击下发指令到服务终端")
+            ToolTip(b, self.quick_tooltip)
             self.chips.append(b)
 
         # 固定动作芯片：与可配置指令区分，使用警示色描边
@@ -906,7 +951,7 @@ class ServicePanel(tk.Frame):
 
         self._reflow_chips(force=True)
 
-    def set_quick_actions(self, actions: list[tuple[str, str]]):
+    def set_quick_actions(self, actions: list[tuple[str, str | Callable[[], None]]]):
         """运行时替换指令芯片组（代理配置变更后调用）。"""
         self.quick_actions = list(actions or [])
         alive = hasattr(self, "chip_bar") and self.chip_bar.winfo_exists()
@@ -1084,10 +1129,9 @@ class ServicePanel(tk.Frame):
         new_text = self.term_buffer.get_display_text()
         if new_text == self._last_rendered_text:
             return
-        self._last_rendered_text = new_text
         self.log_text.configure(state=tk.NORMAL)
-        self.log_text.delete("1.0", tk.END)
-        self.log_text.insert("1.0", new_text)
+        _paint_terminal(self.log_text, self._last_rendered_text, new_text)
+        self._last_rendered_text = new_text
         self.log_text.see(tk.END)
         self.log_text.configure(state=tk.DISABLED)
 
@@ -1168,6 +1212,7 @@ class ServicePanel(tk.Frame):
                 creationflags=creationflags,
                 bufsize=0
             )
+            _remember_session_pid(self.process.pid)
         except Exception as err:
             self.term_buffer.feed(f"[Fail] 启动异常: {err}\n")
             self._render_screen()
@@ -1177,9 +1222,7 @@ class ServicePanel(tk.Frame):
         threading.Thread(target=self._reader_thread, args=(self.process,), daemon=True).start()
 
     def _reader_thread(self, proc: subprocess.Popen):
-        utf8_decoder = codecs.getincrementaldecoder("utf-8")()
-        gbk_decoder = codecs.getincrementaldecoder("gbk")()
-        use_gbk = False
+        decoder = _PipeDecoder()
 
         while True:
             try:
@@ -1187,25 +1230,14 @@ class ServicePanel(tk.Frame):
                 if not chunk:
                     break
                 self._last_output_ts = time.monotonic()
-                if not use_gbk:
-                    try:
-                        text = utf8_decoder.decode(chunk)
-                        if text:
-                            self.output_queue.put(text)
-                    except UnicodeDecodeError:
-                        use_gbk = True
-                        text = gbk_decoder.decode(chunk, final=False)
-                        if text:
-                            self.output_queue.put(text)
-                else:
-                    text = gbk_decoder.decode(chunk, final=False)
-                    if text:
-                        self.output_queue.put(text)
+                text = decoder.decode(chunk)
+                if text:
+                    self.output_queue.put(text)
             except Exception:
                 break
 
         try:
-            rem = gbk_decoder.decode(b"", final=True) if use_gbk else utf8_decoder.decode(b"", final=True)
+            rem = decoder.finish()
             if rem:
                 self.output_queue.put(rem)
         except Exception:
@@ -1282,9 +1314,11 @@ class ServicePanel(tk.Frame):
         self.start_process()
 
     def _on_process_ended(self, exit_code: int, proc=None):
-        if proc is not None and self.process is not None and self.process is not proc:
-            # 旧进程迟到的退出通知，当前已有新会话，忽略
-            return
+        if proc is not None:
+            _forget_session_pid(getattr(proc, "pid", 0))
+            if self.process is not None and self.process is not proc:
+                # 旧进程迟到的退出通知，当前已有新会话，忽略
+                return
         self.is_running = False
         self.process = None
         self.badge.update_status("已停止", THEME["danger"])
@@ -1361,35 +1395,224 @@ class ServicePanel(tk.Frame):
                 pass
 
 
-def clean_lingering_script_processes():
-    """在 GUI 启动前或退出后，精确扫描并清理孤立的脚本历史残留进程"""
-    if os.name != "nt":
+class _PipeDecoder:
+    """按块解码子进程输出：UTF-8 优先，失败的那一块回退 GBK，不锁死后续流。"""
+
+    def __init__(self) -> None:
+        self._utf8 = codecs.getincrementaldecoder("utf-8")()
+
+    def decode(self, chunk: bytes) -> str:
+        pending = self._utf8.getstate()[0]
+        try:
+            return self._utf8.decode(chunk, False)
+        except UnicodeDecodeError:
+            self._utf8.reset()
+            return (pending + chunk).decode("gbk", "replace")
+
+    def finish(self) -> str:
+        pending = self._utf8.getstate()[0]
+        try:
+            return self._utf8.decode(b"", True)
+        except UnicodeDecodeError:
+            self._utf8.reset()
+            return pending.decode("gbk", "replace")
+
+
+def _split_kept_lines(text: str) -> list[str]:
+    if not text:
+        return []
+    return text.split("\n")
+
+
+def _paint_terminal(widget, previous: str, current: str) -> None:
+    """只改脏行。屏幕文本仍是 VirtualTerminalBuffer 的结果，不另解析 ANSI。"""
+    old_lines = _split_kept_lines(previous)
+    new_lines = _split_kept_lines(current)
+    shared = min(len(old_lines), len(new_lines))
+    for index in range(shared):
+        if old_lines[index] == new_lines[index]:
+            continue
+        line = index + 1
+        widget.delete(f"{line}.0", f"{line}.end")
+        widget.insert(f"{line}.0", new_lines[index])
+    if len(old_lines) > len(new_lines):
+        widget.delete(f"{len(new_lines) + 1}.0", "end")
+    elif len(new_lines) > len(old_lines):
+        extra = "\n".join(new_lines[len(old_lines):])
+        prefix = "\n" if old_lines else ""
+        widget.insert("end", prefix + extra)
+
+
+def _bluetooth_command(is_admin: bool) -> list[str]:
+    call = "& './bluetooth.ps1'"
+    if is_admin:
+        call += " -Elevated"
+    return [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " + call,
+    ]
+
+
+def _windowless_launch(
+    pyw: str,
+    pyw_args: str,
+    executable: str,
+    script_dir: str,
+    sibling_exists: bool,
+) -> tuple[str, list[str]]:
+    """bat 已选定的无窗口解释器。PYW 为空时，才从 python.exe 旁路找 pythonw.exe。"""
+    chosen = (pyw or "").strip().strip('"')
+    args = (pyw_args or "").split()
+    if chosen:
+        if not os.path.isabs(chosen) and ("\\" in chosen or "/" in chosen):
+            chosen = os.path.abspath(os.path.join(script_dir, chosen))
+        return chosen, args
+    exe = executable
+    if exe.lower().endswith("python.exe") and sibling_exists:
+        exe = os.path.join(os.path.dirname(exe), "pythonw.exe")
+    return exe, []
+
+
+def _elevation_launched(rc: int) -> bool:
+    # >32 才是已拉起。取消 UAC 时常见 5，也可能是 1223（ERROR_CANCELLED）。
+    return rc > 32 and rc != 1223
+
+
+def _argv0(command_line: str) -> str:
+    text = (command_line or "").strip()
+    if not text:
+        return ""
+    if text[0] == '"':
+        end = text.find('"', 1)
+        return text[1:end] if end > 1 else ""
+    return text.split(None, 1)[0]
+
+
+def _path_is_under(path: str, root: str) -> bool:
+    if not path or not root:
+        return False
+    path_n = os.path.normcase(os.path.abspath(path))
+    root_n = os.path.normcase(os.path.abspath(root))
+    if not root_n.endswith(os.sep):
+        root_n += os.sep
+    return path_n.startswith(root_n)
+
+
+def _orphan_chromedriver_here(name: str, image: str, command_line: str, root: str) -> bool:
+    if (name or "").lower() != "chromedriver.exe":
+        return False
+    resolved = image or _argv0(command_line)
+    return _path_is_under(resolved, root)
+
+
+def _should_stop_orphan_driver(
+    name: str, image: str, command_line: str, parent_alive: bool, root: str
+) -> bool:
+    if parent_alive:
+        return False
+    return _orphan_chromedriver_here(name, image, command_line, root)
+
+
+_session_pids: set[int] = set()
+
+
+def _remember_session_pid(pid: int) -> None:
+    if pid:
+        _session_pids.add(int(pid))
+
+
+def _forget_session_pid(pid: int) -> None:
+    _session_pids.discard(int(pid or 0))
+
+
+def _taskkill_tree(pid: int) -> None:
+    if os.name != "nt" or not pid or pid == os.getpid():
         return
     try:
-        my_pid = os.getpid()
-        # 除脚本自身进程外，同时清理：带本程序 profile 标记的 chrome、
-        # 以及父进程已消失的孤儿 chromedriver（脚本命令行里不含它们的名字，
-        # 旧版仅按 vpscodex.py 匹配，导致每次强杀都残留整棵浏览器进程树）。
-        clean_ps = f"""
-$pattern = 'vpscodex\\.py|vpscodex-chrome-|systemproxy_watcher\\.py|bluetooth\\.ps1'
-Get-CimInstance Win32_Process | Where-Object {{
-    $_.ProcessId -ne {my_pid} -and $_.CommandLine -and $_.CommandLine -match $pattern
-}} | ForEach-Object {{
-    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
-}}
-Get-CimInstance Win32_Process -Filter "Name='chromedriver.exe'" | ForEach-Object {{
-    if (-not (Get-Process -Id $_.ParentProcessId -ErrorAction SilentlyContinue)) {{
-        Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
-    }}
-}}
-"""
         subprocess.run(
-            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", clean_ps],
+            ["taskkill", "/F", "/T", "/PID", str(pid)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             creationflags=subprocess.CREATE_NO_WINDOW,
-            timeout=25
+            timeout=15,
         )
+    except Exception:
+        pass
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0 or os.name != "nt":
+        return False
+    try:
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return False
+        code = ctypes.c_ulong()
+        ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+        kernel32.CloseHandle(handle)
+        return bool(ok) and code.value == 259
+    except Exception:
+        return False
+
+
+def _ps_stdout(data: bytes) -> str:
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", "replace")
+    return data.decode("utf-8-sig", "replace")
+
+
+def _parse_process_json(raw: str) -> list[dict]:
+    raw = (raw or "").strip()
+    if not raw:
+        return []
+    data = json.loads(raw)
+    if isinstance(data, dict):
+        return [data]
+    if isinstance(data, list):
+        return [item for item in data if isinstance(item, dict)]
+    return []
+
+
+def _list_chromedrivers() -> list[dict]:
+    script = (
+        "$p = @(Get-CimInstance Win32_Process -Filter \"Name='chromedriver.exe'\" "
+        "| Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine); "
+        "ConvertTo-Json -InputObject $p -Compress"
+    )
+    out = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+        timeout=25,
+    )
+    return _parse_process_json(_ps_stdout(out.stdout or b""))
+
+
+def clean_lingering_script_processes() -> None:
+    """结束本操控台拉起的进程树，并清掉本目录下父进程已不在的 chromedriver。
+
+    ponytail: 不按脚本名扫全机。Chrome 仍由 vpscodex 的 Job 回收。
+    """
+    if os.name != "nt":
+        return
+    for pid in list(_session_pids):
+        _taskkill_tree(pid)
+    try:
+        for proc in _list_chromedrivers():
+            image = proc.get("ExecutablePath") or ""
+            command = proc.get("CommandLine") or ""
+            parent = int(proc.get("ParentProcessId") or 0)
+            pid = int(proc.get("ProcessId") or 0)
+            if _should_stop_orphan_driver(
+                "chromedriver.exe", image, command, _pid_alive(parent), SCRIPT_DIR
+            ):
+                _taskkill_tree(pid)
     except Exception:
         pass
 
@@ -1955,7 +2178,7 @@ class FieldDeckApp(tk.Tk):
 
         # 代理快捷指令与脚本代理池统一由持久化配置驱动（配置台可增删改）
         proxy_cfg = proxy_config.load()
-        proxy_actions = [(proxy_config.chip_label(p), p) for p in proxy_cfg["quick_actions"]]
+        proxy_actions = self._build_proxy_actions(proxy_cfg["quick_actions"])
         self.panel_proxy = ServicePanel(
             self.content_frame,
             index="02",
@@ -1968,6 +2191,7 @@ class FieldDeckApp(tk.Tk):
             allow_input=True,
             quick_actions=proxy_actions,
             fixed_actions=[("清除代理", self.clear_proxy)],
+            quick_tooltip="点击切换系统代理（守候未运行时直接设置但不守护）",
             config_command=self.open_proxy_config,
             max_buffer_rows=32,
             on_status_change=self.update_services_summary
@@ -1981,8 +2205,8 @@ class FieldDeckApp(tk.Tk):
             subtitle="bluetooth.ps1 · PNP POWER",
             tag="SYSTEM",
             tag_color=THEME["go"],
-            script_name="bluetooth.bat",
-            cmd_list=["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; & './bluetooth.ps1' -Elevated"],
+            script_name="bluetooth.ps1",
+            cmd_list=_bluetooth_command(self._is_admin),
             allow_input=False,
             max_buffer_rows=32,
             on_status_change=self.update_services_summary
@@ -2170,6 +2394,43 @@ class FieldDeckApp(tk.Tk):
             p.restart_process()
         self.update_services_summary()
 
+    def _build_proxy_actions(self, items: list[str]) -> list[tuple[str, Callable[[], None]]]:
+        """构建代理端口芯片列表：运行时发指令给守候，未运行时直写注册表且不启动守候。"""
+        return [
+            (proxy_config.chip_label(p), lambda v=p: self.apply_proxy_chip(v))
+            for p in items
+        ]
+
+    def apply_proxy_chip(self, proxy: str):
+        """点击端口芯片设置系统代理。
+
+        守候运行中交由脚本切换并持续守护；
+        守候未运行时直接设置系统代理与合规例外列表，但不启动守候。
+        """
+        if self.panel_proxy.is_running:
+            self.panel_proxy.send_input(proxy)
+            return
+
+        err, info = apply_system_proxy_registry(proxy)
+        if err:
+            self.panel_proxy.append_log(f"› 设置系统代理失败：{err}\n")
+            return
+
+        try:
+            proxy_config.set_monitoring(True)
+        except Exception:
+            pass
+
+        extra = (
+            "，并纠正原例外列表 CIDR/分隔符异常"
+            if (info.get("had_cidr") or info.get("had_comma"))
+            else ""
+        )
+        self.panel_proxy.append_log(
+            f"› 系统代理已设置为 {info['proxy']}（守候未运行，不持续守护；"
+            f"已应用例外列表 {info['bypass_count']} 项{extra}）\n"
+        )
+
     def open_proxy_config(self):
         """打开代理配置台（模态）：编辑快捷指令与脚本代理池。"""
         ProxyConfigDialog(self, on_apply=self.apply_proxy_config)
@@ -2203,9 +2464,7 @@ class FieldDeckApp(tk.Tk):
         quick = cfg.get("quick_actions") or []
         pool = cfg.get("proxy_pool") or []
 
-        self.panel_proxy.set_quick_actions(
-            [(proxy_config.chip_label(p), p) for p in quick]
-        )
+        self.panel_proxy.set_quick_actions(self._build_proxy_actions(quick))
         self.panel_proxy.append_log(
             f"› 代理配置已更新并持久化 · 快捷指令 {len(quick)} 项 / 脚本代理池 {len(pool)} 项\n"
         )
@@ -2230,7 +2489,11 @@ class FieldDeckApp(tk.Tk):
 
 
 def check_and_elevate_admin() -> bool:
-    """Windows 原生 UAC 静默检测提权"""
+    """当前进程是否继续打开界面。
+
+    已是管理员，或 UAC 被拒绝 / 没拉起时返回 True。
+    只有提权后的进程已经拉起时返回 False，调用方退出。
+    """
     if os.name != "nt":
         return True
     try:
@@ -2239,19 +2502,113 @@ def check_and_elevate_admin() -> bool:
     except Exception:
         pass
 
+    exe = sys.executable
+    sibling_exists = False
+    if exe.lower().endswith("python.exe"):
+        sibling_exists = os.path.isfile(os.path.join(os.path.dirname(exe), "pythonw.exe"))
+    exe, args = _windowless_launch(
+        os.environ.get("PYW", ""),
+        os.environ.get("PYW_ARGS", ""),
+        exe,
+        SCRIPT_DIR,
+        sibling_exists,
+    )
+    params = subprocess.list2cmdline([*args, os.path.abspath(__file__)])
     try:
-        params = f'"{os.path.abspath(__file__)}"'
-        ctypes.windll.shell32.ShellExecuteW(
-            None,
-            "runas",
-            sys.executable,
-            params,
-            SCRIPT_DIR,
-            1
-        )
-        return False
+        shell = ctypes.windll.shell32.ShellExecuteW
+        shell.restype = ctypes.c_void_p
+        launched = shell(None, "runas", exe, params, SCRIPT_DIR, 1) or 0
     except Exception:
         return True
+    if _elevation_launched(int(launched)):
+        return False
+    return True
+
+
+def _self_check() -> None:
+    dec = _PipeDecoder()
+    raw = "中".encode()
+    assert dec.decode(raw[:2]) == ""
+    assert dec.decode(raw[2:]) == "中"
+
+    dec = _PipeDecoder()
+    assert dec.decode("中".encode("gbk")) == "中"
+    assert dec.decode("文".encode()) == "文"
+
+    dec = _PipeDecoder()
+    assert dec.decode(b"\xe4\xb8") == ""
+    assert dec.finish() == b"\xe4\xb8".decode("gbk")
+    assert dec.decode("文".encode()) == "文"
+
+    assert _elevation_launched(42) and _elevation_launched(33)
+    assert not _elevation_launched(32)
+    assert not _elevation_launched(5)
+    assert not _elevation_launched(1223)
+    assert not _elevation_launched(0)
+
+    exe, args = _windowless_launch(
+        r".venv\Scripts\pythonw.exe", "", r"C:\Python312\python.exe", r"C:\app", False
+    )
+    assert exe == os.path.abspath(r"C:\app\.venv\Scripts\pythonw.exe") and args == []
+    exe, args = _windowless_launch("pyw.exe", "-3", r"C:\Python312\python.exe", r"C:\app", True)
+    assert (exe, args) == ("pyw.exe", ["-3"])
+    exe, args = _windowless_launch('"pyw.exe"', "-3", r"C:\Python312\python.exe", r"C:\app", False)
+    assert (exe, args) == ("pyw.exe", ["-3"])
+    exe, args = _windowless_launch("", "", r"C:\Python312\python.exe", r"C:\app", True)
+    assert exe == r"C:\Python312\pythonw.exe" and args == []
+    exe, args = _windowless_launch("", "", r"C:\Python312\python.exe", r"C:\app", False)
+    assert exe == r"C:\Python312\python.exe" and args == []
+
+    root = r"C:\Users\Administrator\Desktop"
+    here = root + r"\chromedriver.exe"
+    assert _should_stop_orphan_driver("chromedriver.exe", here, "", False, root)
+    assert not _should_stop_orphan_driver("chromedriver.exe", here, "", True, root)
+    assert not _should_stop_orphan_driver(
+        "chromedriver.exe", r"C:\other\chromedriver.exe", r"C:\other\vpscodex.py", False, root
+    )
+    assert not _should_stop_orphan_driver(
+        "python.exe", r"C:\other\python.exe", r'"C:\other\vpscodex.py"', False, root
+    )
+    assert not _should_stop_orphan_driver(
+        "chrome.exe",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        "vpscodex-chrome-9",
+        False,
+        root,
+    )
+    assert not _should_stop_orphan_driver(
+        "chromedriver.exe", root + r"-extra\chromedriver.exe", "", False, root
+    )
+    quoted = '"' + root + r'\vendor\chromedriver.exe" --port=9'
+    assert _should_stop_orphan_driver("chromedriver.exe", "", quoted, False, root)
+    assert not _should_stop_orphan_driver(
+        "chromedriver.exe", r"C:\other\chromedriver.exe", quoted, False, root
+    )
+
+    assert _parse_process_json("") == []
+    assert _parse_process_json('{"ProcessId": 3}')[0]["ProcessId"] == 3
+    assert len(_parse_process_json('[{"ProcessId": 1}, {"ProcessId": 2}]')) == 2
+
+    root_tk = tk.Tk()
+    root_tk.withdraw()
+    widget = tk.Text(root_tk)
+    try:
+        _paint_terminal(widget, "", "hello")
+        assert widget.get("1.0", "end-1c") == "hello"
+        _paint_terminal(widget, "hello", "hello\nworld")
+        assert widget.get("1.0", "end-1c") == "hello\nworld"
+        _paint_terminal(widget, "hello\nworld", "hello\nthere")
+        assert widget.get("1.0", "end-1c") == "hello\nthere"
+        _paint_terminal(widget, "hello\nthere", "hello")
+        assert widget.get("1.0", "end-1c") == "hello"
+        _paint_terminal(widget, "hello", "")
+        assert widget.get("1.0", "end-1c") == ""
+        _paint_terminal(widget, "", "a\n\nb")
+        assert widget.get("1.0", "end-1c") == "a\n\nb"
+        _paint_terminal(widget, "a\n\nb", "a\nx\nb")
+        assert widget.get("1.0", "end-1c") == "a\nx\nb"
+    finally:
+        root_tk.destroy()
 
 
 def main():

@@ -17,14 +17,14 @@ if not exist "%APP%" goto missing_app
 rem Prefer an isolated project runtime when one is present.
 if exist ".venv\Scripts\python.exe" (
     ".venv\Scripts\python.exe" -c "import tkinter" >nul 2>&1
-    if not errorlevel 1 (
+    if not errorlevel 1 if exist ".venv\Scripts\pythonw.exe" (
         set "PYW=.venv\Scripts\pythonw.exe"
         goto runtime_ready
     )
 )
 if exist "venv\Scripts\python.exe" (
     "venv\Scripts\python.exe" -c "import tkinter" >nul 2>&1
-    if not errorlevel 1 (
+    if not errorlevel 1 if exist "venv\Scripts\pythonw.exe" (
         set "PYW=venv\Scripts\pythonw.exe"
         goto runtime_ready
     )
@@ -50,7 +50,10 @@ for /f "delims=" %%P in ('where pythonw.exe 2^>nul') do (
     set "PY_CANDIDATE=%%~dpPpython.exe"
     if exist "!PY_CANDIDATE!" (
         "!PY_CANDIDATE!" -c "import tkinter" >nul 2>&1
-        if not errorlevel 1 set "PYW=%%P"
+        if not errorlevel 1 (
+            set "PYW=%%P"
+            goto runtime_ready
+        )
     )
 )
 if defined PYW goto runtime_ready

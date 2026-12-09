@@ -30,14 +30,11 @@ if (-not $isAdmin -and -not $Elevated) {
     try {
         Write-Host "当前会话非管理员，正在请求管理员身份..." -ForegroundColor Yellow
         Start-Process -FilePath $shellExe -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$scriptPath`" -Elevated"
+        exit 0
     }
     catch {
         Write-Host "自动提权失败: $_" -ForegroundColor Red
         Write-Host "继续以当前权限尝试运行（电源管理等特权功能可能受限）..." -ForegroundColor Yellow
-    }
-
-    if ($isAdmin) {
-        exit
     }
 }
 # ======================================================================

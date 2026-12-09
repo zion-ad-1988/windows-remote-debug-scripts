@@ -2,6 +2,7 @@ import winreg
 import time
 import os
 import sys
+import re
 import msvcrt
 import ctypes
 import queue
@@ -19,7 +20,18 @@ PROXY_POOL = [
     "127.0.0.1:7897",
 ]
 DEFAULT_PROXY_INDEX = 0
-BYPASS_LIST = "*.s2api.top,s2api.top,api.100022.xyz,*.100022.xyz,api.280181.xyz;picpi.top;*.picpi.top;us.picpi.top;api.picpi.top;cn.picpi.top;*.processon.com;*.wps.cn;*.trae.cn;*.kdocs.cn;*.1kcode.com;*.snowballbi.com;copilot.tencent.com;galileotelemetry.tencent.com;*.shimo.im;*.bing.com;*.bing.cn;ai.i1988.top;cost.i1988.top;ddns.i1988.top;ddnsgo.i1988.top;*.microsoft.com;*.live.com;*.microsoftonline.com;*.windows.net;localhost;127.*;192.168.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;<local>"
+BYPASS_LIST = (
+    "*.s2api.top;s2api.top;api.100022.xyz;*.100022.xyz;api.280181.xyz;"
+    "picpi.top;*.picpi.top;us.picpi.top;api.picpi.top;cn.picpi.top;"
+    "*.processon.com;*.wps.cn;*.trae.cn;*.kdocs.cn;*.1kcode.com;"
+    "*.snowballbi.com;copilot.tencent.com;galileotelemetry.tencent.com;"
+    "*.shimo.im;*.bing.com;*.bing.cn;ai.i1988.top;cost.i1988.top;"
+    "ddns.i1988.top;ddnsgo.i1988.top;*.microsoft.com;*.live.com;"
+    "*.microsoftonline.com;*.windows.net;localhost;127.*;192.168.*;10.*;"
+    "172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;"
+    "172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;"
+    "<local>"
+)
 CHECK_INTERVAL = 5  # 检测间隔（秒）
 REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 CURRENT_PROXY_ROW = 2
@@ -30,6 +42,7 @@ PROXY_POOL_START_ROW = 8
 # 必须先于布局常量计算应用，行号才能与新代理池长度对齐。
 POOL_SOURCE = "builtin"
 INITIAL_MONITORING = True
+_CUSTOM_BYPASS_RAW: Optional[str] = None
 try:
     import proxy_config as _proxy_config
 except Exception:
@@ -42,9 +55,78 @@ if _proxy_config is not None:
             PROXY_POOL = list(_cfg["proxy_pool"])
             POOL_SOURCE = "file" if _cfg.get("source") == "file" else "builtin"
         INITIAL_MONITORING = bool(_cfg.get("monitoring", True))
+        if _cfg.get("bypass_source") == "file" and _cfg.get("bypass_list"):
+            _CUSTOM_BYPASS_RAW = str(_cfg["bypass_list"])
     except Exception:
         POOL_SOURCE = "builtin"
         INITIAL_MONITORING = True
+        _CUSTOM_BYPASS_RAW = None
+
+
+def _inspect_bypass(raw: str) -> dict:
+    """分析并清洗 Windows 代理例外列表（优先复用 proxy_config，缺失时回退轻量校验）。"""
+    if _proxy_config is not None and hasattr(_proxy_config, "sanitize_bypass_list_detailed"):
+        return _proxy_config.sanitize_bypass_list_detailed(raw)
+
+    raw_str = "" if raw is None else str(raw)
+    comma_fixed = "," in raw_str
+    tokens = [t.strip() for t in re.split(r"[;,\s]+", raw_str) if t and t.strip()]
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    cidr_fixed: list[str] = []
+    dropped: list[str] = []
+    for tok in tokens:
+        if "/" in tok:
+            cidr_fixed.append(tok)
+            continue
+        if tok.lower() == "<local>":
+            norm = "<local>"
+        elif "<" in tok or ">" in tok:
+            dropped.append(tok)
+            continue
+        else:
+            norm = tok.lower()
+        if norm.lower() not in seen:
+            seen.add(norm.lower())
+            cleaned.append(norm)
+    value = ";".join(cleaned)
+    return {
+        "value": value,
+        "items": cleaned,
+        "cidr_fixed": cidr_fixed,
+        "comma_fixed": comma_fixed,
+        "dropped": dropped,
+        "changed": value != raw_str.strip(),
+    }
+
+
+def _describe_bypass_issues(raw: Optional[str]) -> str:
+    """提取原 ProxyOverride 中的格式异常原因，便于日志直观呈现。"""
+    if not raw:
+        return "例外列表为空"
+    info = _inspect_bypass(raw)
+    reasons: list[str] = []
+    if info["cidr_fixed"]:
+        sample = ", ".join(info["cidr_fixed"][:3])
+        if len(info["cidr_fixed"]) > 3:
+            sample += f" 等 {len(info['cidr_fixed'])} 项"
+        reasons.append(f"CIDR/斜杠掩码: {sample}")
+    if info["comma_fixed"]:
+        reasons.append("非规范逗号分隔")
+    if info["dropped"]:
+        sample = ", ".join(info["dropped"][:2])
+        reasons.append(f"无效项: {sample}")
+    return "；".join(reasons)
+
+
+_bypass_init = _inspect_bypass(_CUSTOM_BYPASS_RAW or BYPASS_LIST)
+TARGET_BYPASS_LIST = _bypass_init["value"] or _inspect_bypass(BYPASS_LIST)["value"]
+TARGET_BYPASS_ITEMS = [item for item in TARGET_BYPASS_LIST.split(";") if item]
+_INIT_BYPASS_ISSUE = (
+    _describe_bypass_issues(BYPASS_LIST)
+    if (_CUSTOM_BYPASS_RAW is None and (_bypass_init["cidr_fixed"] or _bypass_init["comma_fixed"] or _bypass_init["dropped"]))
+    else ""
+)
 
 # 清除代理的内部指令标识（与"选中的代理地址"区分）
 PROXY_OFF = "__proxy_off__"
@@ -70,14 +152,21 @@ def _stdin_listener():
 # ====== 配置结束 ======
 
 
+def _query_reg_value(key, name: str):
+    try:
+        return winreg.QueryValueEx(key, name)[0]
+    except (FileNotFoundError, OSError):
+        return None
+
+
 def read_registry() -> tuple[Optional[int], Optional[str], Optional[str]]:
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_PATH, 0, winreg.KEY_READ) as key:
-            enabled = winreg.QueryValueEx(key, "ProxyEnable")[0]
-            server = winreg.QueryValueEx(key, "ProxyServer")[0]
-            bypass = winreg.QueryValueEx(key, "ProxyOverride")[0]
+            enabled = _query_reg_value(key, "ProxyEnable")
+            server = _query_reg_value(key, "ProxyServer")
+            bypass = _query_reg_value(key, "ProxyOverride")
             return enabled, server, bypass
-    except FileNotFoundError:
+    except (FileNotFoundError, OSError):
         return None, None, None
 
 
@@ -94,9 +183,14 @@ def notify_internet_settings():
 
 
 def apply_proxy(proxy_server: str) -> str:
-    write_registry(1, proxy_server, BYPASS_LIST)
+    _, _, old_bypass = read_registry()
+    issue = _describe_bypass_issues(old_bypass) if (old_bypass and old_bypass != TARGET_BYPASS_LIST) else ""
+    write_registry(1, proxy_server, TARGET_BYPASS_LIST)
     notify_internet_settings()
-    return f"[{time.strftime('%H:%M:%S')}] 代理已应用 -> {proxy_server}"
+    ts = time.strftime("%H:%M:%S")
+    if issue and "例外列表为空" not in issue:
+        return f"[{ts}] 代理已应用 -> {proxy_server}（已同步纠正例外列表: {issue}）"
+    return f"[{ts}] 代理已应用 -> {proxy_server}"
 
 
 def clear_proxy() -> str:
@@ -117,32 +211,47 @@ def persist_monitoring(enabled: bool):
 
 
 def check_and_fix(proxy_server: str) -> str | None:
-    """校验并强制恢复目标状态。
+    """校验并强制恢复目标状态（含代理开关、地址端口与 Windows 代理例外列表）。
 
     proxy_server 为空表示目标状态是"代理关闭"——同样每轮校验，
-    被其它程序重新开启时立即清除。
+    被其它程序重新开启或写入异常例外列表时立即清除。
     """
     enabled, server, bypass = read_registry()
+    server_str = server or ""
+    bypass_str = bypass or ""
+    ts = time.strftime("%H:%M:%S")
 
     if not proxy_server:
-        if enabled == 0 and not server:
+        if enabled == 0 and not server_str and not bypass_str:
             return None
+        issue = _describe_bypass_issues(bypass_str) if bypass_str else ""
         write_registry(0, "", "")
         notify_internet_settings()
-        return f"[{time.strftime('%H:%M:%S')}] 检测到代理被重新开启，已再次清除"
+        if enabled != 0 or server_str:
+            if issue:
+                return f"[{ts}] 检测到代理被重新开启，已清除（并清理例外列表: {issue}）"
+            return f"[{ts}] 检测到代理被重新开启，已再次清除"
+        if issue:
+            return f"[{ts}] 检测到异常代理例外列表（{issue}），已清空"
+        return f"[{ts}] 检测到残留代理例外列表，已清空"
 
-    needs_fix = False
-    if enabled != 1:
-        needs_fix = True
-    elif server != proxy_server:
-        needs_fix = True
-    elif bypass != BYPASS_LIST:
-        needs_fix = True
-    if needs_fix:
-        write_registry(1, proxy_server, BYPASS_LIST)
-        notify_internet_settings()
-        return f"[{time.strftime('%H:%M:%S')}] 代理已修正 -> {proxy_server}"
-    return None
+    server_mismatch = (enabled != 1 or server_str != proxy_server)
+    bypass_mismatch = (bypass_str != TARGET_BYPASS_LIST)
+    if not server_mismatch and not bypass_mismatch:
+        return None
+
+    issue = _describe_bypass_issues(bypass_str) if bypass_mismatch else ""
+    write_registry(1, proxy_server, TARGET_BYPASS_LIST)
+    notify_internet_settings()
+
+    if server_mismatch and bypass_mismatch:
+        detail = f"（已纠正例外列表: {issue}）" if issue else "（已同步例外列表）"
+        return f"[{ts}] 代理与例外列表已修正 -> {proxy_server}{detail}"
+    if server_mismatch:
+        return f"[{ts}] 代理已修正 -> {proxy_server}"
+    if issue:
+        return f"[{ts}] Windows 代理例外列表已纠正（{issue}）"
+    return f"[{ts}] Windows 代理例外列表已修正（恢复 {len(TARGET_BYPASS_ITEMS)} 项合规规则）"
 
 
 def append_log(logs: list[str], msg: str):
@@ -277,9 +386,11 @@ def render_static_screen():
     # 直接发送 ANSI 清屏序列，避免后台运行时创建 cmd 窗口。
     pool_src = "配置" if POOL_SOURCE == "file" else "内置"
     sys.stdout.write("\x1b[2J\x1b[H")
-    sys.stdout.write(f"系统代理监控已启动 (间隔 {CHECK_INTERVAL}s | 代理池: {pool_src})\n")
+    sys.stdout.write(
+        f"系统代理监控已启动 (间隔 {CHECK_INTERVAL}s | 代理池: {pool_src} | 例外: {len(TARGET_BYPASS_ITEMS)} 项)\n"
+    )
     sys.stdout.write("\n")
-    sys.stdout.write(f"按 Ctrl+C 停止 · 输入 0 / off 清除代理\n")
+    sys.stdout.write("按 Ctrl+C 停止 · 输入 0 / off 清除代理\n")
     sys.stdout.write(f"{'-' * 50}\n")
     sys.stdout.write("\n")
     sys.stdout.write(
@@ -295,10 +406,16 @@ def render_static_screen():
 def render_dynamic_screen(current_proxy: str, remaining: int, logs: list[str]):
     if current_proxy:
         write_at(CURRENT_PROXY_ROW, f"当前代理: {current_proxy}")
-        write_at(STATUS_ROW, f"下次检测: {remaining}s  |  日志: {len(logs)} 条")
+        write_at(
+            STATUS_ROW,
+            f"下次检测: {remaining}s  |  例外: 守护中({len(TARGET_BYPASS_ITEMS)}项)  |  日志: {len(logs)} 条",
+        )
     else:
         write_at(CURRENT_PROXY_ROW, "当前代理: 已清除 (守候保持关闭)")
-        write_at(STATUS_ROW, f"下次校验: {remaining}s  |  日志: {len(logs)} 条")
+        write_at(
+            STATUS_ROW,
+            f"下次校验: {remaining}s  |  例外: 清理守候  |  日志: {len(logs)} 条",
+        )
 
     for index, proxy_server in enumerate(PROXY_POOL, start=1):
         current_mark = "  <- 当前" if (current_proxy and proxy_server == current_proxy) else ""
@@ -335,8 +452,22 @@ def main():
         current_proxy = ""
 
     render_static_screen()
+    if _INIT_BYPASS_ISSUE:
+        append_log(
+            logs,
+            f"[{time.strftime('%H:%M:%S')}] 已清洗配置中的非规范例外规则（{_INIT_BYPASS_ISSUE}）",
+        )
     if not current_proxy:
         append_log(logs, clear_proxy())
+    else:
+        startup_msg = check_and_fix(current_proxy)
+        if startup_msg:
+            append_log(logs, startup_msg)
+        else:
+            append_log(
+                logs,
+                f"[{time.strftime('%H:%M:%S')}] 启动校验正常 -> {current_proxy}（例外列表 {len(TARGET_BYPASS_ITEMS)} 项合规）",
+            )
     render_screen(current_proxy, CHECK_INTERVAL, logs)
 
     while True:

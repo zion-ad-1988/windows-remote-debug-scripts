@@ -89,6 +89,11 @@ RECYCLE_AFTER_COMMANDS = _env_int("VPSCODEX_RECYCLE_COMMANDS", 1200)
 SETTLE_TIMEOUT = _env_int("VPSCODEX_SETTLE_TIMEOUT", 90)
 # 连续读取失败多少轮后回收会话
 RECYCLE_AFTER_FAILURES = _env_int("VPSCODEX_RECYCLE_FAILURES", 2)
+# 点击远程桌面时若机器未运行，等待状态转为“运行中”的最长秒数与轮询间隔
+WAKE_WAIT_TIMEOUT = _env_int("VPSCODEX_WAKE_WAIT_TIMEOUT", 300)
+WAKE_POLL_INTERVAL = _env_int("VPSCODEX_WAKE_POLL_INTERVAL", 5)
+RUNNING_STATUS = "运行中"
+BOOTING_STATUS_KEYWORDS = ("开机中", "启动中", "唤醒中", "正在开机", "正在启动", "正在唤醒")
 
 LOGIN_INPUT_SELECTOR = (
     "#password, "
@@ -884,13 +889,27 @@ def collect_status(browser: GuardedBrowser, settle: int = 8) -> tuple[str, bool]
     return status, False
 
 
-def open_rdp_file() -> None:
-    if not os.path.exists(RDP_FILE_PATH):
-        log(f"未找到远程桌面文件: {RDP_FILE_PATH}")
-        return
+def is_running_status(status: Optional[str]) -> bool:
+    return normalize_text(status or "") == RUNNING_STATUS
 
+
+def is_booting_status(status: Optional[str]) -> bool:
+    normalized = normalize_text(status or "")
+    return any(keyword in normalized for keyword in BOOTING_STATUS_KEYWORDS)
+
+
+def _rdp_target_error() -> Optional[str]:
+    if not os.path.exists(RDP_FILE_PATH):
+        return f"未找到远程桌面文件: {RDP_FILE_PATH}"
     if os.name != "nt":
-        log("当前系统不支持直接打开 .rdp 文件")
+        return "当前系统不支持直接打开 .rdp 文件"
+    return None
+
+
+def open_rdp_file() -> None:
+    error = _rdp_target_error()
+    if error:
+        log(error)
         return
 
     try:
@@ -900,7 +919,136 @@ def open_rdp_file() -> None:
         log(f"打开远程桌面文件失败: {exc}")
 
 
-def perform_action(browser: GuardedBrowser, choice: str) -> None:
+def wait_until_running(
+    browser: GuardedBrowser,
+    initial_status: str,
+    timeout: int = WAKE_WAIT_TIMEOUT,
+    interval: int = WAKE_POLL_INTERVAL,
+    max_restarts: int = 2,
+) -> tuple[bool, str]:
+    """轮询等待服务器状态转为“运行中”，返回 (是否就绪, 最后状态)。"""
+    started = time.monotonic()
+    deadline = started + timeout
+    last_status = initial_status
+    restarts = 0
+
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            clear_current_line()
+            log(f"等待服务器转为“{RUNNING_STATUS}”超时（{timeout}s），当前状态: {last_status}")
+            return False, last_status
+
+        # 分段 1s 刷新进度，既能实时显示倒计时，也避免 GUI 看门狗误判静默
+        wait_end = time.monotonic() + min(interval, remaining)
+        status_hint = last_status if len(last_status) <= 20 else last_status[:20] + "…"
+        while True:
+            left_total = max(0, int(deadline - time.monotonic() + 0.999))
+            progress(
+                f"等待服务器转为“{RUNNING_STATUS}”（当前: {status_hint}），剩余 {left_total:03d}s..."
+            )
+            left_step = wait_end - time.monotonic()
+            if left_step <= 0:
+                break
+            time.sleep(min(1.0, left_step))
+
+        status, need_recycle = collect_status(browser, settle=8)
+        if need_recycle:
+            if restarts >= max_restarts:
+                clear_current_line()
+                log(f"等待期间多次重建浏览器仍无法读取状态（{status}）")
+                return False, status
+            restarts += 1
+            clear_current_line()
+            log(
+                f"等待期间读取状态异常（{status}），正在重建浏览器"
+                f"（第 {restarts}/{max_restarts} 次）..."
+            )
+            try:
+                browser.restart()
+                browser.goto(URL)
+                status, need_recycle = collect_status(browser, settle=SETTLE_TIMEOUT)
+            except Exception as exc:
+                log(f"浏览器重建失败: {exc}")
+                last_status = f"会话不可用: {exc}"
+                continue
+            if need_recycle:
+                last_status = status
+                continue
+
+        if is_running_status(status):
+            clear_current_line()
+            elapsed = time.monotonic() - started
+            log(f"服务器状态已转为【{status}】（耗时 {elapsed:.0f}s）")
+            return True, status
+
+        if status != last_status:
+            clear_current_line()
+            elapsed = time.monotonic() - started
+            log(f"服务器状态变更为【{status}】（已等待 {elapsed:.0f}s）")
+            last_status = status
+
+
+def open_rdp_when_ready(browser: GuardedBrowser) -> None:
+    """打开远程桌面；若服务器当前非“运行中”，先唤醒并等待其转为“运行中”。"""
+    error = _rdp_target_error()
+    if error:
+        log(error)
+        return
+
+    status, need_recycle = collect_status(browser, settle=8)
+    if need_recycle:
+        clear_current_line()
+        log(f"读取服务器状态异常（{status}），正在重建浏览器后重试...")
+        try:
+            browser.restart()
+            browser.goto(URL)
+            status, need_recycle = collect_status(browser, settle=SETTLE_TIMEOUT)
+        except Exception as exc:
+            log(f"浏览器重建失败，取消打开远程桌面: {exc}")
+            return
+        if need_recycle:
+            log(f"仍无法确认服务器状态（{status}），取消打开远程桌面")
+            return
+
+    if is_running_status(status):
+        open_rdp_file()
+        return
+
+    if is_booting_status(status):
+        log(
+            f"当前服务器状态为【{status}】，无需重复唤醒，正在等待转为“{RUNNING_STATUS}”..."
+        )
+    else:
+        log(
+            f"当前服务器状态为【{status}】（非“{RUNNING_STATUS}”），正在尝试唤醒并等待就绪..."
+        )
+        if not perform_action(browser, "1"):
+            # 点击失败时再确认一次状态：可能已由其他入口触发唤醒或已经运行中
+            fresh_status, fresh_recycle = collect_status(browser, settle=8)
+            if not fresh_recycle and is_running_status(fresh_status):
+                open_rdp_file()
+                return
+            if not fresh_recycle and is_booting_status(fresh_status):
+                log(
+                    f"检测到服务器已进入【{fresh_status}】，继续等待转为“{RUNNING_STATUS}”..."
+                )
+                status = fresh_status
+            else:
+                log(
+                    f"未能触发【唤醒】操作（当前状态: {fresh_status}），取消打开远程桌面"
+                )
+                return
+
+    ready, final_status = wait_until_running(browser, initial_status=status)
+    if not ready:
+        log(f"未打开远程桌面文件（最后状态: {final_status}）")
+        return
+
+    open_rdp_file()
+
+
+def perform_action(browser: GuardedBrowser, choice: str) -> bool:
     action_map = {"1": "唤醒", "2": "休眠", "3": "关机"}
     popup_confirm_map = {"2": "确认休眠", "3": "确认关机"}
 
@@ -921,11 +1069,11 @@ def perform_action(browser: GuardedBrowser, choice: str) -> None:
             collect_status(browser, settle=SETTLE_TIMEOUT)
         except Exception as retry_exc:
             log(f"浏览器重建失败，操作中止: {retry_exc}")
-            return
+            return False
 
     if not browser.click_text(action):
         log(f"未找到可点击按钮: {action}")
-        return
+        return False
 
     log(f"已点击【{action}】按钮")
 
@@ -935,6 +1083,7 @@ def perform_action(browser: GuardedBrowser, choice: str) -> None:
             log(f"已点击弹窗【{popup_text}】")
         else:
             log(f"未检测到弹窗【{popup_text}】，或按钮暂不可点")
+    return True
 
 
 # ============================== 管道输入 ==============================
@@ -1133,7 +1282,7 @@ def menu_loop(browser: GuardedBrowser) -> None:
             return
 
         if choice == "4":
-            open_rdp_file()
+            open_rdp_when_ready(browser)
             time.sleep(2)
             continue
 

@@ -646,6 +646,47 @@ def apply_system_proxy_registry(proxy: str) -> tuple[Optional[str], dict]:
     }
 
 
+def sync_system_proxy_bypass_if_enabled() -> tuple[Optional[str], Optional[dict]]:
+    """当系统代理当前处于开启状态时，把最新合规排除列表同步写入注册表。
+
+    返回 (error, info)。若系统代理未启用（ProxyEnable != 1），返回 (None, None)。
+    """
+    bypass_str = proxy_config.load_bypass_list()
+    bypass_items = [item for item in bypass_str.split(";") if item]
+    try:
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, REG_INTERNET, 0, winreg.KEY_READ
+        ) as rkey:
+            try:
+                enabled = winreg.QueryValueEx(rkey, "ProxyEnable")[0]
+            except OSError:
+                enabled = 0
+            try:
+                server = winreg.QueryValueEx(rkey, "ProxyServer")[0] or ""
+            except OSError:
+                server = ""
+            try:
+                old_bypass = winreg.QueryValueEx(rkey, "ProxyOverride")[0] or ""
+            except OSError:
+                old_bypass = ""
+
+        if enabled != 1:
+            return None, None
+        if old_bypass == bypass_str:
+            return None, {"updated": False, "count": len(bypass_items), "server": server}
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, REG_INTERNET, 0, winreg.KEY_SET_VALUE
+        ) as wkey:
+            winreg.SetValueEx(wkey, "ProxyOverride", 0, winreg.REG_SZ, bypass_str)
+        ctypes.windll.wininet.InternetSetOptionW(0, 39, 0, 0)
+        ctypes.windll.wininet.InternetSetOptionW(0, 37, 0, 0)
+        return None, {"updated": True, "count": len(bypass_items), "server": server}
+    except OSError as exc:
+        return str(exc), None
+
+
 class ServicePanel(tk.Frame):
     """服务操控面板（丝印编号 + 模块标签 + 启停键组 + 指令芯片 + 终端缓冲区）"""
     def __init__(
@@ -812,7 +853,7 @@ class ServicePanel(tk.Frame):
                 width=28, height=28, radius=6, icon="sliders", icon_size=13
             )
             self.btn_config.pack(side=tk.RIGHT, padx=(5, 0), pady=2)
-            ToolTip(self.btn_config, "代理配置 · 快捷指令与脚本代理池")
+            ToolTip(self.btn_config, "代理配置 · 快捷指令、代理池与排除列表")
 
         if self.quick_actions or self.fixed_actions:
             self._build_chip_bar()
@@ -1618,21 +1659,22 @@ def clean_lingering_script_processes() -> None:
 
 
 class ProxyConfigDialog(tk.Toplevel):
-    """代理配置台：维护窗口快捷指令与守候脚本预设代理池。
+    """代理配置台：维护窗口快捷指令、守候脚本代理池与 Windows 代理排除列表。
 
-    两处变更统一写入 %LOCALAPPDATA%\\NexusFieldDeck\\proxy_config.json，
-    守候脚本启动时加载该文件，因此跨重启永久生效。
+    三处变更统一写入 %LOCALAPPDATA%\\NexusFieldDeck\\proxy_config.json，
+    守候脚本与直写注册表均加载该文件，因此跨重启永久生效。
     """
 
-    QUICK_AREA_H = 138   # 约 4 行可视
-    POOL_AREA_H = 170    # 约 5 行可视
+    QUICK_AREA_H = 112   # 约 3 行可视
+    POOL_AREA_H = 136    # 约 4 行可视
 
     def __init__(self, master: tk.Tk, on_apply: Callable[[dict], None]):
         super().__init__(master)
         self.withdraw()
         self.title("代理配置 · PROXY CONFIG")
         self.configure(bg=THEME["bg_deepest"])
-        self.resizable(False, False)
+        self.resizable(True, True)
+        self.minsize(880, 500)
         self.transient(master)
 
         self._on_apply = on_apply
@@ -1668,21 +1710,34 @@ class ProxyConfigDialog(tk.Toplevel):
 
         tk.Label(
             root,
-            text="统一维护操控台指令芯片与守候脚本预设代理池 · 变更写入 proxy_config.json 后永久生效",
+            text="统一维护操控台指令芯片、守候脚本代理池与 Windows 代理排除列表 · 变更写入 proxy_config.json 后永久生效",
             font=("Segoe UI", 9), fg=THEME["text_lo"], bg=THEME["bg_deepest"]
         ).pack(anchor=tk.W, pady=(6, 10))
 
         rule = tk.Frame(root, bg=THEME["line_soft"], height=1)
         rule.pack(fill=tk.X, pady=(0, 12))
 
+        body = tk.Frame(root, bg=THEME["bg_deepest"])
+        body.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
+        body.grid_columnconfigure(0, weight=1, uniform="cfg_col", minsize=430)
+        body.grid_columnconfigure(1, weight=1, uniform="cfg_col", minsize=420)
+        body.grid_rowconfigure(0, weight=1)
+
+        left_col = tk.Frame(body, bg=THEME["bg_deepest"])
+        left_col.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+
         self._build_section(
-            root, "01", "窗口快捷指令", "QUICK ACTIONS",
-            "显示为面板上的 CMD 芯片", self.QUICK_AREA_H, "quick"
+            left_col, "01", "窗口快捷指令", "QUICK ACTIONS",
+            "显示为面板上的 CMD 芯片", self.QUICK_AREA_H, "quick", expand=False
         )
         self._build_section(
-            root, "02", "脚本代理池", "PROXY_POOL",
-            "序号 1 为默认代理 · 终端按 1~N 切换", self.POOL_AREA_H, "pool"
+            left_col, "02", "脚本代理池", "PROXY_POOL",
+            "序号 1 为默认代理 · 终端按 1~N 切换", self.POOL_AREA_H, "pool", expand=True
         )
+
+        right_col = tk.Frame(body, bg=THEME["bg_deepest"])
+        right_col.grid(row=0, column=1, sticky="nsew")
+        self._build_bypass_section(right_col)
 
         self.status_lbl = tk.Label(
             root, text="", font=("Segoe UI", 9, "bold"), anchor=tk.W,
@@ -1719,13 +1774,17 @@ class ProxyConfigDialog(tk.Toplevel):
         ).pack(side=tk.RIGHT)
 
     def _build_section(self, parent, index: str, title: str, tag: str,
-                       note: str, height: int, section_key: str):
+                       note: str, height: int, section_key: str, expand: bool = False):
         card = tk.Frame(
             parent, bg=THEME["bg_panel"],
             highlightbackground=THEME["line_soft"], highlightthickness=1,
             padx=14, pady=12
         )
-        card.pack(fill=tk.X, pady=(0, 10))
+        card.pack(
+            fill=tk.BOTH if expand else tk.X,
+            expand=expand,
+            pady=(0, 10) if not expand else (0, 0),
+        )
 
         head = tk.Frame(card, bg=THEME["bg_panel"])
         head.pack(fill=tk.X, pady=(0, 8))
@@ -1747,7 +1806,7 @@ class ProxyConfigDialog(tk.Toplevel):
         ).pack(side=tk.RIGHT, pady=(2, 0))
 
         wrap, canvas, inner = self._scroll_area(card, height)
-        wrap.pack(fill=tk.X)
+        wrap.pack(fill=tk.BOTH if expand else tk.X, expand=expand)
 
         footer = tk.Frame(card, bg=THEME["bg_panel"])
         footer.pack(fill=tk.X, pady=(8, 0))
@@ -1773,6 +1832,86 @@ class ProxyConfigDialog(tk.Toplevel):
         else:
             self._pool_canvas, self._pool_inner = canvas, inner
             self._pool_scroll = wrap
+
+    def _build_bypass_section(self, parent):
+        card = tk.Frame(
+            parent, bg=THEME["bg_panel"],
+            highlightbackground=THEME["line_soft"], highlightthickness=1,
+            padx=14, pady=12
+        )
+        card.pack(fill=tk.BOTH, expand=True)
+
+        head = tk.Frame(card, bg=THEME["bg_panel"])
+        head.pack(fill=tk.X, pady=(0, 8))
+        tk.Label(
+            head, text="03", font=("Consolas", 10, "bold"),
+            fg=THEME["bg_panel"], bg=THEME["signal"], padx=6, pady=1
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        tk.Label(
+            head, text="代理排除列表", font=("Segoe UI", 11, "bold"),
+            fg=THEME["text_hi"], bg=THEME["bg_panel"]
+        ).pack(side=tk.LEFT)
+        tk.Label(
+            head, text="BYPASS_LIST", font=("Consolas", 8, "bold"),
+            fg=THEME["info"], bg=THEME["bg_raise"], padx=5, pady=2
+        ).pack(side=tk.LEFT, padx=(10, 0))
+        self._bypass_count_lbl = tk.Label(
+            head, text="共 0 项", font=("Segoe UI", 8, "bold"),
+            fg=THEME["text_lo"], bg=THEME["bg_panel"]
+        )
+        self._bypass_count_lbl.pack(side=tk.RIGHT, pady=(2, 0))
+
+        wrap = tk.Frame(
+            card, bg=THEME["bg_inset"],
+            highlightbackground=THEME["line_soft"], highlightthickness=1,
+            padx=6, pady=6
+        )
+        wrap.pack(fill=tk.BOTH, expand=True)
+        self._bypass_wrap = wrap
+
+        text = tk.Text(
+            wrap,
+            width=42,
+            height=15,
+            wrap=tk.WORD,
+            bg=THEME["bg_inset"],
+            fg=THEME["term_text"],
+            insertbackground=THEME["signal"],
+            selectbackground=THEME["signal"],
+            selectforeground=THEME["bg_inset"],
+            relief=tk.FLAT,
+            font=("Consolas", 10),
+            undo=True,
+        )
+        bar = tk.Scrollbar(
+            wrap, orient=tk.VERTICAL, command=text.yview, width=9,
+            bg=THEME["bg_panel"], troughcolor=THEME["bg_inset"], relief=tk.FLAT
+        )
+        text.configure(yscrollcommand=bar.set)
+        text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        bar.pack(side=tk.RIGHT, fill=tk.Y, padx=(4, 0))
+
+        text.bind("<KeyRelease>", self._on_bypass_edited)
+        text.bind("<Control-Return>", lambda _e: (self._apply(), "break")[1])
+        self._bypass_text = text
+
+        footer = tk.Frame(card, bg=THEME["bg_panel"])
+        footer.pack(fill=tk.X, pady=(8, 0))
+
+        btn_fmt = DeckButton(
+            footer, "规范化", command=self._format_bypass,
+            bg_color=THEME["bg_raise"], hover_color=THEME["line_strong"],
+            text_color=THEME["text_hi"], border_color=THEME["line_soft"],
+            font_style=("Segoe UI", 9, "bold"),
+            width=70, height=26, radius=5
+        )
+        btn_fmt.pack(side=tk.LEFT)
+        ToolTip(btn_fmt, "自动将 CIDR/逗号分隔转为 Windows 规范格式，每行一项并去重")
+
+        tk.Label(
+            footer, text="每行一项（或 ; / , 分隔）· 支持 域名 / *.x.com / IP / 10.* / <local>",
+            font=("Segoe UI", 8), fg=THEME["text_lo"], bg=THEME["bg_panel"]
+        ).pack(side=tk.LEFT, padx=(10, 0))
 
     def _scroll_area(self, parent, height: int):
         wrap = tk.Frame(
@@ -1893,6 +2032,55 @@ class ProxyConfigDialog(tk.Toplevel):
     def _on_wheel(self, event, canvas: tk.Canvas):
         canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
 
+    # ---------- 排除列表辅助 ----------
+    def _on_bypass_edited(self, _event=None):
+        self._bypass_wrap.configure(highlightbackground=THEME["line_soft"])
+        self._refresh_bypass_count()
+
+    def _refresh_bypass_count(self):
+        raw = self._bypass_text.get("1.0", "end-1c")
+        info = proxy_config.sanitize_bypass_list_detailed(raw)
+        count = len(info["items"])
+        rejected = len(info["rejected"])
+        if rejected:
+            self._bypass_count_lbl.configure(
+                text=f"有效 {count} 项 · 异常 {rejected} 项", fg=THEME["danger"]
+            )
+        else:
+            self._bypass_count_lbl.configure(
+                text=f"共 {count} 项", fg=THEME["text_lo"]
+            )
+
+    def _set_bypass_editor(self, items: list[str]):
+        self._bypass_text.delete("1.0", tk.END)
+        self._bypass_text.insert("1.0", "\n".join(items))
+        self._bypass_text.see("1.0")
+        self._bypass_wrap.configure(highlightbackground=THEME["line_soft"])
+        self._refresh_bypass_count()
+
+    def _format_bypass(self):
+        raw = self._bypass_text.get("1.0", "end-1c")
+        info = proxy_config.sanitize_bypass_list_detailed(raw)
+        items = info["items"]
+        if not items:
+            self._bypass_wrap.configure(highlightbackground=THEME["danger"])
+            self._set_status("排除列表为空或无有效规则，无法规范化", "error")
+            return
+
+        self._set_bypass_editor(items)
+        notes: list[str] = []
+        if info["cidr_converted"]:
+            notes.append(f"转换 CIDR {len(info['cidr_converted'])} 项")
+        if info["comma_fixed"]:
+            notes.append("拆分逗号分隔")
+        if info["rejected"]:
+            sample = ", ".join(info["rejected"][:3])
+            if len(info["rejected"]) > 3:
+                sample += f" 等 {len(info['rejected'])} 项"
+            notes.append(f"已移除不兼容项：{sample}")
+        detail = f"（{'，'.join(notes)}）" if notes else "（格式已规范）"
+        self._set_status(f"排除列表已规范化为 {len(items)} 项{detail}，点击「应用并生效」保存", "ok")
+
     # ---------- 数据 ----------
     def _populate(self, cfg: dict):
         for info in self._quick_rows + self._pool_rows:
@@ -1905,10 +2093,16 @@ class ProxyConfigDialog(tk.Toplevel):
         for value in cfg.get("proxy_pool", []):
             self._add_row("pool", value)
 
+        bypass_raw = cfg.get("bypass_list") or proxy_config.DEFAULT_BYPASS_LIST
+        bypass_items = proxy_config.sanitize_bypass_list_detailed(bypass_raw)["items"]
+        self._set_bypass_editor(bypass_items)
+
         source = "配置文件" if cfg.get("source") == "file" else "内置默认"
+        bypass_src = "自定义" if cfg.get("bypass_source") == "file" else "内置默认"
         self._set_status(
             f"当前生效 · 快捷指令 {len(cfg.get('quick_actions', []))} 项 / "
-            f"代理池 {len(cfg.get('proxy_pool', []))} 项（来源：{source}）",
+            f"代理池 {len(cfg.get('proxy_pool', []))} 项 / "
+            f"排除列表 {len(bypass_items)} 项（{source} · 排除：{bypass_src}）",
             "idle"
         )
 
@@ -1941,6 +2135,22 @@ class ProxyConfigDialog(tk.Toplevel):
             return [], f"{label} 至少需要保留 1 项"
         return cleaned, None
 
+    def _validate_bypass(self) -> tuple[str, list[str], Optional[str]]:
+        raw = self._bypass_text.get("1.0", "end-1c")
+        info = proxy_config.sanitize_bypass_list_detailed(raw)
+        if info["rejected"]:
+            self._bypass_wrap.configure(highlightbackground=THEME["danger"])
+            self._bypass_text.focus_set()
+            sample = ", ".join(info["rejected"][:4])
+            if len(info["rejected"]) > 4:
+                sample += f" 等 {len(info['rejected'])} 项"
+            return "", [], f"排除列表包含 Windows 不支持写法：{sample}（请修改或先点「规范化」清理）"
+        if not info["items"]:
+            self._bypass_wrap.configure(highlightbackground=THEME["danger"])
+            self._bypass_text.focus_set()
+            return "", [], "代理排除列表至少需要保留 1 项（可点「恢复默认」）"
+        return info["value"], info["items"], None
+
     def _apply(self):
         # 快捷指令允许留空占位，应用前自动剪除空行
         for info in list(self._quick_rows):
@@ -1957,8 +2167,13 @@ class ProxyConfigDialog(tk.Toplevel):
             self._set_status(err, "error")
             return
 
+        bypass, bypass_items, err = self._validate_bypass()
+        if err:
+            self._set_status(err, "error")
+            return
+
         try:
-            payload = proxy_config.save(quick, pool)
+            payload = proxy_config.save(quick, pool, bypass_list=bypass)
         except (OSError, ValueError) as exc:
             self._set_status(f"写入配置失败：{exc}", "error")
             return
@@ -1968,6 +2183,7 @@ class ProxyConfigDialog(tk.Toplevel):
             info["var"].set(value)
         for info, value in zip(self._pool_rows, pool):
             info["var"].set(value)
+        self._set_bypass_editor(bypass_items)
 
         try:
             self._on_apply(payload)
@@ -1982,9 +2198,11 @@ class ProxyConfigDialog(tk.Toplevel):
         self._populate({
             "quick_actions": list(proxy_config.DEFAULT_QUICK_ACTIONS),
             "proxy_pool": list(proxy_config.DEFAULT_PROXY_POOL),
+            "bypass_list": proxy_config.sanitize_bypass_list(proxy_config.DEFAULT_BYPASS_LIST),
+            "bypass_source": "default",
             "source": "default",
         })
-        self._set_status("已载入内置默认值，点击「应用并生效」写回配置", "idle")
+        self._set_status("已载入内置默认值（含排除列表），点击「应用并生效」写回配置", "idle")
 
     def _set_status(self, text: str, kind: str = "idle"):
         color = {
@@ -1996,15 +2214,18 @@ class ProxyConfigDialog(tk.Toplevel):
         self.status_lbl.configure(text=prefix + text, fg=color)
 
     def _center_on(self, master: tk.Tk):
-        w, h = self.winfo_reqwidth(), self.winfo_reqheight()
+        sw = max(640, self.winfo_screenwidth() - 40)
+        sh = max(480, self.winfo_screenheight() - 80)
+        w = min(sw, max(880, self.winfo_reqwidth()))
+        h = min(sh, max(500, self.winfo_reqheight()))
         try:
             px, py = master.winfo_rootx(), master.winfo_rooty()
             pw, ph = master.winfo_width(), master.winfo_height()
         except Exception:
             px = py = 0
             pw, ph = 1440, 900
-        x = max(0, px + (pw - w) // 2)
-        y = max(0, py + (ph - h) // 2)
+        x = max(0, min(sw - w, px + (pw - w) // 2))
+        y = max(0, min(sh - h, py + (ph - h) // 2))
         self.geometry(f"{w}x{h}+{x}+{y}")
 
     def _close(self):
@@ -2432,7 +2653,7 @@ class FieldDeckApp(tk.Tk):
         )
 
     def open_proxy_config(self):
-        """打开代理配置台（模态）：编辑快捷指令与脚本代理池。"""
+        """打开代理配置台（模态）：编辑快捷指令、脚本代理池与代理排除列表。"""
         ProxyConfigDialog(self, on_apply=self.apply_proxy_config)
 
     def clear_proxy(self):
@@ -2460,23 +2681,32 @@ class FieldDeckApp(tk.Tk):
         )
 
     def apply_proxy_config(self, cfg: dict):
-        """配置写入后刷新芯片组；守候脚本在运行中则按新代理池自动重启。"""
+        """配置写入后刷新芯片组；守候脚本在运行中则按新配置重启，否则若代理启用则同步例外列表。"""
         quick = cfg.get("quick_actions") or []
         pool = cfg.get("proxy_pool") or []
+        bypass_items = [x for x in (cfg.get("bypass_list") or "").split(";") if x]
 
         self.panel_proxy.set_quick_actions(self._build_proxy_actions(quick))
         self.panel_proxy.append_log(
-            f"› 代理配置已更新并持久化 · 快捷指令 {len(quick)} 项 / 脚本代理池 {len(pool)} 项\n"
+            f"› 代理配置已更新并持久化 · 快捷指令 {len(quick)} 项 / 代理池 {len(pool)} 项 / 排除列表 {len(bypass_items)} 项\n"
         )
         self.panel_proxy.append_log(
             f"› 配置文件: {cfg.get('path', proxy_config.config_path())}\n"
         )
 
         if self.panel_proxy.is_running:
-            self.panel_proxy.append_log("› 守候脚本按新代理池重启\n")
+            self.panel_proxy.append_log("› 守候脚本按新配置重启\n")
             self.panel_proxy.restart_process()
         else:
-            self.panel_proxy.append_log("› 下次启动守候脚本时按新代理池加载\n")
+            err, info = sync_system_proxy_bypass_if_enabled()
+            if err:
+                self.panel_proxy.append_log(f"› 同步 Windows 排除列表失败：{err}\n")
+            elif info and info.get("updated"):
+                self.panel_proxy.append_log(
+                    f"› 当前系统代理已启用，已同步更新 Windows 排除列表（{info['count']} 项）\n"
+                )
+            else:
+                self.panel_proxy.append_log("› 下次启动守候脚本或点击端口设置时按新配置加载\n")
 
     def on_close(self):
         if any(p.is_running for p in self.panels):

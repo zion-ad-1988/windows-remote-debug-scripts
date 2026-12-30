@@ -13,11 +13,11 @@ from typing import Optional
 # 内置默认代理池。实际生效列表优先取自 proxy_config.json
 #（由操控台「代理配置」面板维护，变更永久生效）；配置缺失时回退到下面的内置值。
 PROXY_POOL = [
+    "127.0.0.1:7897",
     "127.0.0.1:20808",
-    "127.0.0.1:10808",
+    "127.0.0.1:10999",
     "127.0.0.1:9990",
     "127.0.0.1:8890",
-    "127.0.0.1:7897",
 ]
 DEFAULT_PROXY_INDEX = 0
 BYPASS_LIST = (
@@ -385,9 +385,10 @@ def write_at(row: int, text: str = ""):
 def render_static_screen():
     # 直接发送 ANSI 清屏序列，避免后台运行时创建 cmd 窗口。
     pool_src = "配置" if POOL_SOURCE == "file" else "内置"
+    bypass_src = "配置" if _CUSTOM_BYPASS_RAW else "内置"
     sys.stdout.write("\x1b[2J\x1b[H")
     sys.stdout.write(
-        f"系统代理监控已启动 (间隔 {CHECK_INTERVAL}s | 代理池: {pool_src} | 例外: {len(TARGET_BYPASS_ITEMS)} 项)\n"
+        f"系统代理监控已启动 (间隔 {CHECK_INTERVAL}s | 代理池: {pool_src} | 例外: {len(TARGET_BYPASS_ITEMS)} 项[{bypass_src}])\n"
     )
     sys.stdout.write("\n")
     sys.stdout.write("按 Ctrl+C 停止 · 输入 0 / off 清除代理\n")

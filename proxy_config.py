@@ -43,11 +43,11 @@ DEFAULT_QUICK_ACTIONS = [
 
 # 守候脚本预设代理池的出厂默认值（序号 1 为默认代理）
 DEFAULT_PROXY_POOL = [
+    "127.0.0.1:7897",
     "127.0.0.1:20808",
-    "127.0.0.1:10808",
+    "127.0.0.1:10999",
     "127.0.0.1:9990",
     "127.0.0.1:8890",
-    "127.0.0.1:7897",
 ]
 
 # 单侧配置项上限（与按键编号展示、界面高度相匹配）
@@ -305,14 +305,22 @@ def sanitize_bypass_list_detailed(raw: Any) -> dict:
     cleaned: list[str] = []
     seen: set[str] = set()
     cidr_fixed: list[str] = []
+    cidr_converted: list[tuple[str, list[str]]] = []
     dropped: list[str] = []
+    rejected: list[str] = []
 
     for tok in tokens:
         kind, items = _normalize_bypass_token(tok)
         if kind == "cidr":
             cidr_fixed.append(tok)
+            if items:
+                cidr_converted.append((tok, list(items)))
+            else:
+                rejected.append(tok)
+                continue
         elif kind == "drop":
             dropped.append(tok)
+            rejected.append(tok)
             continue
 
         for item in items:
@@ -326,8 +334,10 @@ def sanitize_bypass_list_detailed(raw: Any) -> dict:
         "value": value,
         "items": cleaned,
         "cidr_fixed": cidr_fixed,
+        "cidr_converted": cidr_converted,
         "comma_fixed": comma_fixed,
         "dropped": dropped,
+        "rejected": rejected,
         "changed": value != raw_str.strip(),
     }
 
@@ -402,10 +412,17 @@ def save(quick_actions: list[str], proxy_pool: list[str],
     if monitoring is None:
         monitoring = bool(existing.get("monitoring", DEFAULT_MONITORING))
 
+    default_bypass = sanitize_bypass_list(DEFAULT_BYPASS_LIST)
     if bypass_list is not None:
         sanitized_bypass = sanitize_bypass_list(bypass_list)
+        if not sanitized_bypass:
+            raise ValueError("代理排除列表至少需要保留 1 项")
+        if sanitized_bypass == default_bypass:
+            sanitized_bypass = ""
     elif existing.get("bypass_list"):
         sanitized_bypass = sanitize_bypass_list(existing.get("bypass_list"))
+        if sanitized_bypass == default_bypass:
+            sanitized_bypass = ""
     else:
         sanitized_bypass = ""
 
